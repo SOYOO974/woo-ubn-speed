@@ -4,7 +4,7 @@
  * Plugin Name: UBN Speed Shipping
  * Plugin URI: https://soyoo.re
  * Description: Custom plugin to Integrate UBN shipping with Conforama.
- * Version: 1.4.5
+ * Version: 1.4.6
  * Author: soyoo.re
  * License: GPL2
  */
@@ -12,7 +12,7 @@
 if (!defined('ABSPATH')) exit;
 
 if (!defined('UBN_SS_VERSION')) {
-	define('UBN_SS_VERSION', '1.4.5');
+	define('UBN_SS_VERSION', '1.4.6');
 }
 if (!defined('UBN_ASYNC_SHIPMENT_HOOK')) {
 	define('UBN_ASYNC_SHIPMENT_HOOK', 'ubn_process_shipment_async');
@@ -268,26 +268,81 @@ function ubn_get_retry_delays() {
 }
 
 /**
- * Determine whether an API failure is transient (network / timeout / 5xx / upstream receiver outage)
- * vs permanent (4xx validation, postcode, wallet balance, auth).
+ * Determine whether an API failure is an ambiguous post-connection timeout where the
+ * upstream UBN receiver may still process and create the shipment in the background.
+ * Retrying these automatically causes duplicate shipments when /shipments is not idempotent.
  */
-function ubn_is_retryable_shipment_failure($is_wp_error, $status_code = 0, $decoded_response = null, $raw_response = '') {
-	if ($is_wp_error) {
+function ubn_is_ambiguous_shipment_timeout($is_wp_error, $status_code = 0, $decoded_response = null, $raw_response = '') {
+	$haystack = strtolower((string) $raw_response . ' ' . wp_json_encode($decoded_response));
+
+	// Pre-connection failures never reached the upstream API and remain safe to retry
+	if (preg_match('/could not resolve host|name or service not known|failed to connect|couldn\'t connect|connection refused|connection timed out|ssl connection timeout/', $haystack)) {
+		return false;
+	}
+
+	$api_err_code = is_array($decoded_response) ? strtolower((string) ($decoded_response['code'] ?? '')) : '';
+	if (in_array($api_err_code, ['receiver_error', 'timeout', 'http_request_failed'], true)) {
 		return true;
 	}
 
 	$code = (int) $status_code;
-	if ($code === 0 || $code >= 500 || in_array($code, [408, 425, 429], true)) {
+	if (in_array($code, [408, 502, 504, 524], true)) {
 		return true;
 	}
 
-	$api_err_code = is_array($decoded_response) ? (string) ($decoded_response['code'] ?? '') : '';
-	if (in_array($api_err_code, ['receiver_error', 'http_request_failed', 'connect_error', 'timeout'], true)) {
+	if (preg_match('/operation timed out|timed out|gateway time-out|gateway timeout|empty reply|connection reset|recv failure/', $haystack)) {
+		return true;
+	}
+
+	return false;
+}
+
+/**
+ * Decode stored _ubn_shipment_error meta and check whether it came from an ambiguous timeout.
+ */
+function ubn_error_meta_is_ambiguous_timeout($error_meta) {
+	if (empty($error_meta)) {
+		return false;
+	}
+
+	$decoded = is_array($error_meta) ? $error_meta : json_decode((string) $error_meta, true);
+	if (!is_array($decoded)) {
+		return ubn_is_ambiguous_shipment_timeout(false, 0, null, (string) $error_meta);
+	}
+
+	if (!empty($decoded['ambiguous_timeout'])) {
+		return true;
+	}
+
+	$status_code = (isset($decoded['status_code']) && is_numeric($decoded['status_code'])) ? (int) $decoded['status_code'] : 0;
+	$is_wp_error = (($decoded['status_code'] ?? '') === 'wp_error') || !empty($decoded['wp_error']);
+	$raw         = (string) ($decoded['raw'] ?? ($decoded['wp_error'] ?? ''));
+	$resp        = is_array($decoded['response'] ?? null) ? $decoded['response'] : null;
+
+	return ubn_is_ambiguous_shipment_timeout($is_wp_error, $status_code, $resp, $raw);
+}
+
+/**
+ * Determine whether an API failure is safely retryable (only clear pre-connection errors
+ * or explicit upstream throttling/maintenance 425/429/503 — never ambiguous timeouts/502).
+ */
+function ubn_is_retryable_shipment_failure($is_wp_error, $status_code = 0, $decoded_response = null, $raw_response = '') {
+	if (ubn_is_ambiguous_shipment_timeout($is_wp_error, $status_code, $decoded_response, $raw_response)) {
+		return false;
+	}
+
+	$code = (int) $status_code;
+	if (in_array($code, [425, 429, 503], true)) {
+		return true;
+	}
+
+	$api_err_code = is_array($decoded_response) ? strtolower((string) ($decoded_response['code'] ?? '')) : '';
+	if ($api_err_code === 'connect_error') {
 		return true;
 	}
 
 	$haystack = strtolower((string) $raw_response . ' ' . wp_json_encode($decoded_response));
-	if (preg_match('/curl error|failed to connect|couldn\'t connect|timed out|operation timed out|connection reset|connection refused|bad gateway|service unavailable|gateway time-out/', $haystack)) {
+	if (preg_match('/could not resolve host|name or service not known|failed to connect|couldn\'t connect|connection refused|connection timed out|ssl connection timeout/', $haystack)) {
 		return true;
 	}
 
@@ -433,6 +488,39 @@ function ubn_handle_scheduled_shipment_attempt($order_id, $attempt = 1) {
 		$order->delete_meta_data('_ubn_next_retry_attempt');
 		ubn_save_order_safely($order);
 		return;
+	}
+
+	if ($attempt > 1) {
+		$existing_error = ubn_get_order_meta_val($order, '_ubn_shipment_error');
+		if ($existing_error && ubn_error_meta_is_ambiguous_timeout($existing_error)) {
+			ubn_clear_scheduled_shipment_retries($order_id);
+			delete_post_meta($order_id, '_ubn_next_retry_at');
+			delete_post_meta($order_id, '_ubn_next_retry_attempt');
+			update_post_meta($order_id, '_ubn_retry_exhausted', 'yes');
+
+			$order->delete_meta_data('_ubn_next_retry_at');
+			$order->delete_meta_data('_ubn_next_retry_attempt');
+			$order->update_meta_data('_ubn_retry_exhausted', 'yes');
+			$order->add_order_note(
+				sprintf(
+					'UBN Speed : nouvelle tentative automatique #%d bloquée afin d\'éviter un doublon après un timeout amont (vérifier WC-%s dans UBN Speed).',
+					$attempt,
+					$order->get_order_number()
+				),
+				false
+			);
+			ubn_save_order_safely($order);
+			ubn_add_log(
+				'debug',
+				'',
+				'',
+				'',
+				'',
+				$order_id,
+				sprintf('Scheduled attempt #%d blocked to prevent duplicate after ambiguous timeout', $attempt)
+			);
+			return;
+		}
 	}
 
 	$status = $order->get_status();
@@ -863,7 +951,8 @@ function ubn_send_shipment_failure_email(
     $payload,
     $error_data,
     $attempt = 1,
-    $was_retryable = false
+    $was_retryable = false,
+    $is_ambiguous = false
 ) {
 
     $raw_emails = get_option('ubn_ss_admin_error_emails', "saifwebservices@gmail.com, julien@soyoo.re");
@@ -872,15 +961,22 @@ function ubn_send_shipment_failure_email(
         $recipients = [get_option('admin_email')];
     }
 
-    $attempt = max(1, (int) $attempt);
-    $suffix  = ($attempt > 1) ? ' (After ' . $attempt . ' Attempts)' : '';
+    $attempt   = max(1, (int) $attempt);
+    $suffix    = ($attempt > 1) ? ' (After ' . $attempt . ' Attempts)' : '';
+    $order     = wc_get_order($order_id);
+    $order_ref = $order ? $order->get_order_number() : $order_id;
 
     $subject =
         '[UBN] Shipment Creation Failed' . $suffix . ' - Order #' . $order_id;
 
     $message = '';
 
-    if ($was_retryable && $attempt >= UBN_MAX_SHIPMENT_ATTEMPTS) {
+    if ($is_ambiguous) {
+        $message .= sprintf(
+            "WARNING (ANTI-DUPLICATE GUARD): UBN Speed timed out after receiving the request (ambiguous upstream state — the shipment may still have been created in the background by UBN Speed).\nAutomatic retries were blocked to prevent duplicate shipments. Check reference WC-%s in UBN Speed before any manual retry.\n\n",
+            $order_ref
+        );
+    } elseif ($was_retryable && $attempt >= UBN_MAX_SHIPMENT_ATTEMPTS) {
         $message .= sprintf(
             "UBN Speed shipment creation failed permanently after %d automatic attempts (+5 min, +30 min, +2 h).\nManual intervention is required.\n\n",
             $attempt
@@ -1079,10 +1175,13 @@ function ubn_create_shipment($order_id, $options = []) {
 		$payload = ubn_build_shipment_payload($order);
 		$config  = ubn_get_api_config();
 
-		$record_shipment_failure = function ($err_msg, $status_code_val, $error_payload_meta, $email_error_data, $is_retryable, $endpoint_val = '') use ($order, $order_id, $payload, $context, $attempt) {
+		$record_shipment_failure = function ($err_msg, $status_code_val, $error_payload_meta, $email_error_data, $is_retryable, $endpoint_val = '', $is_ambiguous = false) use ($order, $order_id, $payload, $context, $attempt) {
 			$error_payload_meta['attempt']      = $attempt;
 			$error_payload_meta['max_attempts'] = UBN_MAX_SHIPMENT_ATTEMPTS;
 			$error_payload_meta['recorded_at']  = current_time('mysql');
+			if ($is_ambiguous) {
+				$error_payload_meta['ambiguous_timeout'] = true;
+			}
 
 			$error_json = wp_json_encode($error_payload_meta, JSON_PRETTY_PRINT);
 
@@ -1105,7 +1204,7 @@ function ubn_create_shipment($order_id, $options = []) {
 			if ($context === 'scheduled') {
 				$retry_delays = ubn_get_retry_delays();
 
-				if ($is_retryable && isset($retry_delays[$attempt])) {
+				if (!$is_ambiguous && $is_retryable && isset($retry_delays[$attempt])) {
 					$delay        = (int) $retry_delays[$attempt];
 					$next_attempt = $attempt + 1;
 					$next_run_ts  = ubn_schedule_shipment_attempt($order_id, $next_attempt, $delay);
@@ -1129,7 +1228,7 @@ function ubn_create_shipment($order_id, $options = []) {
 					return;
 				}
 
-				// Final scheduled failure (all retries exhausted OR permanent 4xx error)
+				// Final scheduled failure (all retries exhausted OR permanent/ambiguous error)
 				delete_post_meta($order_id, '_ubn_next_retry_at');
 				delete_post_meta($order_id, '_ubn_next_retry_attempt');
 				update_post_meta($order_id, '_ubn_retry_exhausted', 'yes');
@@ -1137,15 +1236,21 @@ function ubn_create_shipment($order_id, $options = []) {
 				$order->delete_meta_data('_ubn_next_retry_at');
 				$order->delete_meta_data('_ubn_next_retry_attempt');
 				$order->update_meta_data('_ubn_retry_exhausted', 'yes');
-				$order->add_order_note(
-					sprintf(
+				$note_msg = $is_ambiguous
+					? sprintf(
+						'UBN Speed : timeout amont détecté (Tentative #%d/%d — %s). Relances automatiques bloquées pour éviter un doublon : vérifier WC-%s dans UBN Speed avant toute relance manuelle.',
+						$attempt,
+						UBN_MAX_SHIPMENT_ATTEMPTS,
+						$err_msg,
+						$order->get_order_number()
+					)
+					: sprintf(
 						'UBN Speed : échec définitif de création d\'expédition (Tentative #%d/%d — %s). Intervention manuelle requise.',
 						$attempt,
 						UBN_MAX_SHIPMENT_ATTEMPTS,
 						$err_msg
-					),
-					false
-				);
+					);
+				$order->add_order_note($note_msg, false);
 				ubn_save_order_safely($order);
 
 				ubn_send_shipment_failure_email(
@@ -1153,13 +1258,18 @@ function ubn_create_shipment($order_id, $options = []) {
 					$payload ?: [],
 					$email_error_data,
 					$attempt,
-					$is_retryable
+					$is_retryable,
+					$is_ambiguous
 				);
 			} else {
-				$order->add_order_note(
-					sprintf('UBN Speed : échec lors de la création manuelle de l\'expédition (%s).', $err_msg),
-					false
-				);
+				$note_msg = $is_ambiguous
+					? sprintf(
+						'UBN Speed : timeout amont lors de la création manuelle (%s). Vérifier WC-%s dans UBN Speed avant de relancer pour éviter un doublon.',
+						$err_msg,
+						$order->get_order_number()
+					)
+					: sprintf('UBN Speed : échec lors de la création manuelle de l\'expédition (%s).', $err_msg);
+				$order->add_order_note($note_msg, false);
 				ubn_save_order_safely($order);
 			}
 		};
@@ -1195,22 +1305,27 @@ function ubn_create_shipment($order_id, $options = []) {
 				'X-UBN-Customer'    => $config['partner_id'],
 				'X-UBN-Timestamp'   => $timestamp,
 				'X-UBN-Sign'        => $signature,
+				'Idempotency-Key'   => 'WC-' . $order->get_order_number(),
 				'Content-Type'      => 'application/json',
 			],
 			'body'    => $body_raw,
-			'timeout' => ($context === 'scheduled') ? 45 : 30,
+			'timeout' => 45,
 		]);
 
 		// WP / cURL Network Error
 		if (is_wp_error($response)) {
-			$wp_err_msg = $response->get_error_message();
+			$wp_err_msg   = $response->get_error_message();
+			$is_retryable = ubn_is_retryable_shipment_failure(true, 0, null, $wp_err_msg);
+			$is_ambiguous = ubn_is_ambiguous_shipment_timeout(true, 0, null, $wp_err_msg);
+
 			$record_shipment_failure(
 				'Erreur de connexion UBN : ' . $wp_err_msg,
 				'wp_error',
 				['status_code' => 'wp_error', 'wp_error' => $wp_err_msg],
 				['wp_error' => $wp_err_msg],
-				true,
-				$endpoint
+				$is_retryable,
+				$endpoint,
+				$is_ambiguous
 			);
 
 			return [
@@ -1233,6 +1348,7 @@ function ubn_create_shipment($order_id, $options = []) {
 			}
 
 			$is_retryable = ubn_is_retryable_shipment_failure(false, $status_code, $data, $response_body);
+			$is_ambiguous = ubn_is_ambiguous_shipment_timeout(false, $status_code, $data, $response_body);
 
 			$record_shipment_failure(
 				$err_msg,
@@ -1248,7 +1364,8 @@ function ubn_create_shipment($order_id, $options = []) {
 					'decoded_response' => $data,
 				],
 				$is_retryable,
-				$endpoint
+				$endpoint,
+				$is_ambiguous
 			);
 
 			return [
@@ -3312,8 +3429,12 @@ function ubn_render_order_metabox($post_or_order) {
 				admin_url('admin.php?ubn_action=retry_shipment&order_id=' . $order_id),
 				'ubn_retry_shipment_' . $order_id
 			);
-			echo '<p style="color:#dc3232;font-weight:600;margin-bottom:8px;">✕ Échec de création de l\'expédition UBN.</p>';
-			echo '<p><a href="' . esc_url($retry_url) . '" class="button button-primary" onclick="return confirm(\'Relancer la création de l\\\'expédition UBN Speed ?\');">Réessayer maintenant</a></p>';
+			$order_ref = $order ? $order->get_order_number() : $order_id;
+			echo '<p style="color:#dc3232;font-weight:600;margin-bottom:8px;">Échec de création de l\'expédition UBN.</p>';
+			if (ubn_error_meta_is_ambiguous_timeout($error)) {
+				echo '<p style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:8px;border-radius:4px;font-size:12px;margin-bottom:8px;"><strong>Attention anti-doublon :</strong> timeout UBN. Vérifier <code>WC-' . esc_html($order_ref) . '</code> dans UBN Speed avant de relancer.</p>';
+			}
+			echo '<p><a href="' . esc_url($retry_url) . '" class="button button-primary" onclick="return confirm(\'Avez-vous vérifié que la commande n\\\'existe pas déjà dans UBN Speed avant de relancer ?\');">Réessayer maintenant</a></p>';
 		} elseif ($order && ubn_is_ubn_order($order)) {
 			$create_url = wp_nonce_url(
 				admin_url('admin.php?ubn_action=retry_shipment&order_id=' . $order_id),
@@ -3484,6 +3605,8 @@ function ubn_show_shipment_debug_admin($order) {
 		$retry_banner = '';
 		if ($next_retry_at > time()) {
 			$retry_banner = '<div style="margin-top:8px;padding:8px 10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:4px;color:#1e40af;font-size:12px;font-weight:600;">Nouvelle tentative automatique #' . esc_html($next_attempt ?: 2) . '/' . esc_html(UBN_MAX_SHIPMENT_ATTEMPTS) . ' programmée à ' . esc_html(wp_date('d/m/Y H:i', $next_retry_at)) . '.</div>';
+		} elseif (ubn_error_meta_is_ambiguous_timeout($error)) {
+			$retry_banner = '<div style="margin-top:8px;padding:8px 10px;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;color:#92400e;font-size:12px;font-weight:600;">Garde-fou anti-doublon : timeout amont UBN. L\'expédition a peut-être quand même été créée côté UBN Speed. Vérifier la référence WC-' . esc_html($order->get_order_number()) . ' sur UBN Speed avant toute relance manuelle.</div>';
 		}
 
 		echo '

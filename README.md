@@ -32,6 +32,9 @@ define('UBN_SOURCE_SITE', 'https://conforama.re');
 
 ## Historique des Versions
 
+* **v1.4.6** :
+  * **Garde-fou anti-doublon sur timeouts amont (`502 receiver_error` / `cURL error 28`)** : retrait des erreurs à état incertain (`502`, `504`, `408`, `524`, `receiver_error`, `Operation timed out`, `wp_error` post-connexion) des échecs retentés automatiquement — les auto-retries (+5 min / +30 min / +2 h) sont désormais réservés aux erreurs de pré-connexion (`Could not resolve host`, `Connection refused`, `Connection timed out`) et aux codes `425`/`429`/`503`.
+  * **Double verrouillage & Traçabilité** : blocage préventif dans `ubn_handle_scheduled_shipment_attempt()` si un timeout amont a déjà été enregistré, envoi du header `Idempotency-Key: WC-{order_number}` avec timeout uniformisé à `45 s`, et bannière d'avertissement anti-doublon dans l'e-mail d'alerte et la fiche commande WooCommerce.
 * **v1.4.5** :
   * **Persistance stricte des erreurs d'expédition (`_ubn_shipment_error`)** : suppression du nettoyage automatique sur `woocommerce_process_shop_order_meta` qui effaçait silencieusement l'alerte d'erreur lors d'une mise à jour de commande (modification d'adresse, changement de statut, synchronisation ERP) avant même que l'expédition ne soit créée, et ajout de l'état d'erreur + bouton d'action rapide dans la métabox latérale *UBN Shipment*.
   * **Alerte des commandes UBN sans étiquette dans le Rapport Journalier (`ubn-daily-report.php`)** : détection et mise en évidence en tête du rapport matinal de toute commande payée/active (`_ubn_order = yes` hors `pending`/`on-hold`/`cancelled`/`refunded`/`failed`) dont l'étiquette UBN Speed n'a pas pu être générée (`_ubn_shipment_created != yes`), y compris les jours où aucune autre étiquette n'a été créée.
