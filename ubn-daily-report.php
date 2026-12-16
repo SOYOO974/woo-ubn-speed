@@ -325,13 +325,22 @@ function ubn_build_missing_shipments_alert_html($missing_orders) {
             ? ubn_get_order_edit_link($order)
             : admin_url('post.php?post=' . $order_id . '&action=edit');
 
+        $is_ambiguous = !empty($error_raw)
+            && function_exists('ubn_error_meta_is_ambiguous_timeout')
+            && ubn_error_meta_is_ambiguous_timeout($error_raw);
+
         if ($next_retry_at > time()) {
             $state_label = 'Relance auto prévue à ' . wp_date('H:i', $next_retry_at);
+        } elseif ($is_ambiguous) {
+            $state_label = 'Timeout UBN (vérifier anti-doublon)';
         } elseif (!empty($error_raw)) {
             $state_label = 'Échec API UBN Speed';
         } else {
             $state_label = 'Étiquette UBN non générée';
         }
+
+        $action_label = $is_ambiguous ? 'Vérifier sur UBN' : 'Créer l\'étiquette';
+        $action_bg    = $is_ambiguous ? '#d97706' : '#dc2626';
 
         $postcode = $order->get_shipping_postcode() ?: $order->get_billing_postcode();
         $city     = $order->get_shipping_city() ?: $order->get_billing_city();
@@ -342,7 +351,7 @@ function ubn_build_missing_shipments_alert_html($missing_orders) {
             <td style="padding: 8px 10px; border-bottom: 1px solid #fecaca;">' . esc_html($order->get_formatted_billing_full_name()) . ' (' . esc_html(trim($postcode . ' ' . $city)) . ')</td>
             <td style="padding: 8px 10px; border-bottom: 1px solid #fecaca; color: #991b1b; font-weight: 600;">' . esc_html($state_label) . '</td>
             <td style="padding: 8px 10px; border-bottom: 1px solid #fecaca; text-align: right;">
-                <a href="' . esc_url($edit_url) . '" target="_blank" rel="noopener" style="display: inline-block; background: #dc2626; color: #ffffff; text-decoration: none; padding: 6px 12px; border-radius: 4px; font-weight: 600; font-size: 12px;">Créer l\'étiquette</a>
+                <a href="' . esc_url($edit_url) . '" target="_blank" rel="noopener" style="display: inline-block; background: ' . esc_attr($action_bg) . '; color: #ffffff; text-decoration: none; padding: 6px 12px; border-radius: 4px; font-weight: 600; font-size: 12px;">' . esc_html($action_label) . '</a>
             </td>
         </tr>';
     }

@@ -4,7 +4,7 @@
  * Plugin Name: UBN Speed Shipping
  * Plugin URI: https://soyoo.re
  * Description: Custom plugin to Integrate UBN shipping with Conforama.
- * Version: 1.4.6
+ * Version: 1.4.7
  * Author: soyoo.re
  * License: GPL2
  */
@@ -12,7 +12,7 @@
 if (!defined('ABSPATH')) exit;
 
 if (!defined('UBN_SS_VERSION')) {
-	define('UBN_SS_VERSION', '1.4.6');
+	define('UBN_SS_VERSION', '1.4.7');
 }
 if (!defined('UBN_ASYNC_SHIPMENT_HOOK')) {
 	define('UBN_ASYNC_SHIPMENT_HOOK', 'ubn_process_shipment_async');
@@ -22,6 +22,12 @@ if (!defined('UBN_ASYNC_SHIPMENT_GROUP')) {
 }
 if (!defined('UBN_MAX_SHIPMENT_ATTEMPTS')) {
 	define('UBN_MAX_SHIPMENT_ATTEMPTS', 4);
+}
+if (!defined('UBN_TRACKING_LOOKUP_URL')) {
+	define('UBN_TRACKING_LOOKUP_URL', 'https://ubn-speed.fr/wp-json/ubn-tracking/v1/lookup');
+}
+if (!defined('UBN_RECONCILE_SHIPMENT_HOOK')) {
+	define('UBN_RECONCILE_SHIPMENT_HOOK', 'ubn_reconcile_candidate_shipment_async');
 }
 
 // Declare WooCommerce HPOS (custom_order_tables) compatibility
@@ -268,6 +274,67 @@ function ubn_get_retry_delays() {
 }
 
 /**
+ * Extract candidate_tracking, wallet_ref, ref_commande and retry_allowed from either
+ * a direct UBN API response array or a stored _ubn_shipment_error meta value.
+ */
+function ubn_extract_candidate_shipment_info($source) {
+	$result = [
+		'candidate_tracking' => '',
+		'wallet_ref'         => '',
+		'ref_commande'       => '',
+		'retry_allowed'      => null,
+	];
+
+	if (empty($source)) {
+		return $result;
+	}
+
+	$arr = is_array($source) ? $source : json_decode((string) $source, true);
+	if (!is_array($arr)) {
+		return $result;
+	}
+
+	$resp = (isset($arr['response']) && is_array($arr['response'])) ? $arr['response'] : $arr;
+	$nested = [];
+	if (isset($resp['data']['data']) && is_array($resp['data']['data'])) {
+		$nested = $resp['data']['data'];
+	}
+	$mid = (isset($resp['data']) && is_array($resp['data'])) ? $resp['data'] : [];
+
+	$candidate_tracking = $nested['candidate_tracking']
+		?? ($mid['candidate_tracking']
+		?? ($resp['candidate_tracking']
+		?? ($arr['candidate_tracking'] ?? '')));
+
+	$wallet_ref = $nested['wallet_ref']
+		?? ($mid['wallet_ref']
+		?? ($resp['wallet_ref']
+		?? ($arr['wallet_ref'] ?? '')));
+
+	$ref_commande = $nested['ref_commande']
+		?? ($mid['ref_commande']
+		?? ($resp['ref_commande'] ?? ''));
+
+	$retry_allowed = null;
+	if (array_key_exists('retry_allowed', $nested)) {
+		$retry_allowed = (bool) $nested['retry_allowed'];
+	} elseif (array_key_exists('retry_allowed', $mid)) {
+		$retry_allowed = (bool) $mid['retry_allowed'];
+	} elseif (array_key_exists('retry_allowed', $resp)) {
+		$retry_allowed = (bool) $resp['retry_allowed'];
+	} elseif (array_key_exists('retry_allowed', $arr)) {
+		$retry_allowed = (bool) $arr['retry_allowed'];
+	}
+
+	$result['candidate_tracking'] = sanitize_text_field((string) $candidate_tracking);
+	$result['wallet_ref']         = sanitize_text_field((string) $wallet_ref);
+	$result['ref_commande']       = sanitize_text_field((string) $ref_commande);
+	$result['retry_allowed']      = $retry_allowed;
+
+	return $result;
+}
+
+/**
  * Determine whether an API failure is an ambiguous post-connection timeout where the
  * upstream UBN receiver may still process and create the shipment in the background.
  * Retrying these automatically causes duplicate shipments when /shipments is not idempotent.
@@ -280,8 +347,13 @@ function ubn_is_ambiguous_shipment_timeout($is_wp_error, $status_code = 0, $deco
 		return false;
 	}
 
+	$cand = ubn_extract_candidate_shipment_info($decoded_response);
+	if (!empty($cand['candidate_tracking'])) {
+		return true;
+	}
+
 	$api_err_code = is_array($decoded_response) ? strtolower((string) ($decoded_response['code'] ?? '')) : '';
-	if (in_array($api_err_code, ['receiver_error', 'timeout', 'http_request_failed'], true)) {
+	if (in_array($api_err_code, ['receiver_error', 'timeout', 'http_request_failed', 'shipment_outcome_unknown'], true)) {
 		return true;
 	}
 
@@ -289,8 +361,11 @@ function ubn_is_ambiguous_shipment_timeout($is_wp_error, $status_code = 0, $deco
 	if (in_array($code, [408, 502, 504, 524], true)) {
 		return true;
 	}
+	if ($code === 409 && ($cand['retry_allowed'] === false || strpos($haystack, 'timeout') !== false || strpos($haystack, 'peut-etre creee') !== false)) {
+		return true;
+	}
 
-	if (preg_match('/operation timed out|timed out|gateway time-out|gateway timeout|empty reply|connection reset|recv failure/', $haystack)) {
+	if (preg_match('/operation timed out|timed out|timeout receiver|expedition peut-etre creee|shipment_outcome_unknown|gateway time-out|gateway timeout|empty reply|connection reset|recv failure/', $haystack)) {
 		return true;
 	}
 
@@ -546,6 +621,372 @@ function ubn_handle_scheduled_shipment_attempt($order_id, $attempt = 1) {
 		'context' => 'scheduled',
 		'attempt' => $attempt,
 	]);
+}
+
+function ubn_clear_scheduled_candidate_reconciliations($order_id) {
+	$order_id = (int) $order_id;
+	if (!$order_id) {
+		return;
+	}
+
+	if (function_exists('as_get_scheduled_actions') && function_exists('as_unschedule_action')) {
+		$actions = as_get_scheduled_actions([
+			'hook'     => UBN_RECONCILE_SHIPMENT_HOOK,
+			'group'    => UBN_ASYNC_SHIPMENT_GROUP,
+			'status'   => class_exists('ActionScheduler_Store') ? \ActionScheduler_Store::STATUS_PENDING : 'pending',
+			'per_page' => 50,
+		], 'objects');
+
+		if (is_array($actions)) {
+			foreach ($actions as $action) {
+				if (!is_object($action) || !method_exists($action, 'get_args')) {
+					continue;
+				}
+				$a_args = $action->get_args();
+				$a_oid  = is_array($a_args) ? (int) ($a_args['order_id'] ?? ($a_args[0]['order_id'] ?? ($a_args[0] ?? 0))) : 0;
+				if ($a_oid === $order_id) {
+					as_unschedule_action(UBN_RECONCILE_SHIPMENT_HOOK, $a_args, UBN_ASYNC_SHIPMENT_GROUP);
+				}
+			}
+		}
+	}
+}
+
+function ubn_schedule_candidate_reconciliation($order_id, $candidate_tracking, $wallet_ref = '', $attempt = 1, $delay_seconds = 45) {
+	$order_id      = (int) $order_id;
+	$delay_seconds = max(5, (int) $delay_seconds);
+	$run_at        = time() + $delay_seconds;
+	$args          = [
+		'order_id'           => $order_id,
+		'candidate_tracking' => sanitize_text_field((string) $candidate_tracking),
+		'wallet_ref'         => sanitize_text_field((string) $wallet_ref),
+		'attempt'            => max(1, (int) $attempt),
+	];
+
+	if (function_exists('as_schedule_single_action')) {
+		as_schedule_single_action($run_at, UBN_RECONCILE_SHIPMENT_HOOK, $args, UBN_ASYNC_SHIPMENT_GROUP, true);
+	} else {
+		wp_schedule_single_event($run_at, UBN_RECONCILE_SHIPMENT_HOOK, [$args]);
+	}
+
+	return $run_at;
+}
+
+add_action(UBN_RECONCILE_SHIPMENT_HOOK, 'ubn_handle_scheduled_candidate_reconcile', 10, 4);
+
+function ubn_handle_scheduled_candidate_reconcile($order_id, $candidate_tracking = '', $wallet_ref = '', $attempt = 1) {
+	if (is_array($order_id)) {
+		$candidate_tracking = (string) ($order_id['candidate_tracking'] ?? '');
+		$wallet_ref         = (string) ($order_id['wallet_ref'] ?? '');
+		$attempt            = (int) ($order_id['attempt'] ?? 1);
+		$order_id           = (int) ($order_id['order_id'] ?? 0);
+	}
+
+	$order_id = (int) $order_id;
+	$attempt  = max(1, (int) $attempt);
+	if (!$order_id) {
+		return;
+	}
+
+	$order = wc_get_order($order_id);
+	if (!$order) {
+		return;
+	}
+
+	if (ubn_get_order_meta_val($order, '_ubn_shipment_created') === 'yes') {
+		return;
+	}
+
+	$rec = ubn_reconcile_shipment_from_tracking(
+		$order_id,
+		$candidate_tracking,
+		$wallet_ref,
+		'auto_reconcile_delayed',
+		$attempt
+	);
+
+	if (!empty($rec['success'])) {
+		return;
+	}
+
+	// Still not found (or lookup error) at T+45s -> mark exhausted and alert admins with verdict
+	delete_post_meta($order_id, '_ubn_next_retry_at');
+	delete_post_meta($order_id, '_ubn_next_retry_attempt');
+	update_post_meta($order_id, '_ubn_retry_exhausted', 'yes');
+
+	$order->delete_meta_data('_ubn_next_retry_at');
+	$order->delete_meta_data('_ubn_next_retry_attempt');
+	$order->update_meta_data('_ubn_retry_exhausted', 'yes');
+
+	$verdict_msg = $rec['message'] ?? 'Expédition introuvable sur UBN Speed.';
+	$order->add_order_note(
+		sprintf(
+			'UBN Speed : vérification différée (T+45 s) du suivi candidat %s négative (%s). Relances automatiques bloquées pour éviter un doublon (Wallet : %s). Vérifier sur UBN Speed avant toute action manuelle.',
+			$candidate_tracking ?: 'N/A',
+			$verdict_msg,
+			$wallet_ref ?: 'N/A'
+		),
+		false
+	);
+	ubn_save_order_safely($order);
+
+	$stored_err = ubn_get_order_meta_val($order, '_ubn_shipment_error');
+	$decoded_err = is_array($stored_err) ? $stored_err : json_decode((string) $stored_err, true);
+	if (!is_array($decoded_err)) {
+		$decoded_err = ['raw_error' => (string) $stored_err];
+	}
+	$decoded_err['delayed_reconcile_check'] = $rec;
+
+	$payload = ubn_build_shipment_payload($order);
+	ubn_send_shipment_failure_email(
+		$order_id,
+		$payload ?: [],
+		$decoded_err,
+		$attempt,
+		false,
+		true
+	);
+}
+
+/**
+ * Persist a confirmed UBN shipment (normal creation or tracking-lookup reconciliation),
+ * clear error/retry flags, notify the store and log success.
+ */
+function ubn_finalize_shipment_success($order, array $data, $context = 'scheduled', $attempt = 1, $endpoint = '', $payload = [], $status_code = 200, $note_override = '') {
+	$order    = is_a($order, 'WC_Order') ? $order : wc_get_order($order);
+	$order_id = $order ? $order->get_id() : 0;
+	if (!$order_id) {
+		return [
+			'success' => false,
+			'message' => 'Commande introuvable lors de la finalisation UBN.',
+		];
+	}
+
+	ubn_clear_scheduled_shipment_retries($order_id);
+	ubn_clear_scheduled_candidate_reconciliations($order_id);
+
+	delete_post_meta($order_id, '_ubn_shipment_error');
+	delete_post_meta($order_id, '_ubn_next_retry_at');
+	delete_post_meta($order_id, '_ubn_next_retry_attempt');
+	delete_post_meta($order_id, '_ubn_retry_exhausted');
+
+	$success_json = wp_json_encode($data, JSON_PRETTY_PRINT);
+
+	// Save shipment meta (both legacy post meta and HPOS order object meta)
+	update_post_meta($order_id, '_ubn_order', 'yes');
+	update_post_meta($order_id, '_ubn_shipment_created', 'yes');
+	update_post_meta($order_id, '_ubn_shipment_attempts', (string) $attempt);
+	update_post_meta($order_id, '_ubn_shipment_success', $success_json);
+	update_post_meta($order_id, '_ubn_tracking_number', $data['tracking_number'] ?? '');
+	update_post_meta($order_id, '_ubn_shipment_id', $data['shipment_id'] ?? '');
+	update_post_meta($order_id, '_ubn_wallet_debit', $data['wallet_debit'] ?? '');
+	update_post_meta($order_id, '_ubn_wallet_ref', $data['wallet_ref'] ?? '');
+	update_post_meta($order_id, '_ubn_pdf_url', $data['pdf_url'] ?? '');
+	update_post_meta($order_id, '_ubn_shipment_response', $data);
+
+	if ($order && is_a($order, 'WC_Order')) {
+		$order->delete_meta_data('_ubn_shipment_error');
+		$order->delete_meta_data('_ubn_next_retry_at');
+		$order->delete_meta_data('_ubn_next_retry_attempt');
+		$order->delete_meta_data('_ubn_retry_exhausted');
+
+		$order->update_meta_data('_ubn_order', 'yes');
+		$order->update_meta_data('_ubn_shipment_created', 'yes');
+		$order->update_meta_data('_ubn_shipment_attempts', (string) $attempt);
+		$order->update_meta_data('_ubn_shipment_success', $success_json);
+		$order->update_meta_data('_ubn_tracking_number', sanitize_text_field($data['tracking_number'] ?? ''));
+		$order->update_meta_data('_ubn_shipment_id', sanitize_text_field($data['shipment_id'] ?? ''));
+		$order->update_meta_data('_ubn_wallet_debit', sanitize_text_field($data['wallet_debit'] ?? ''));
+		$order->update_meta_data('_ubn_wallet_ref', sanitize_text_field($data['wallet_ref'] ?? ''));
+		$order->update_meta_data('_ubn_pdf_url', esc_url_raw($data['pdf_url'] ?? ''));
+		$order->update_meta_data('_ubn_shipment_response', $data);
+
+		$note = !empty($note_override)
+			? $note_override
+			: sprintf(
+				'Expédition UBN Speed créée avec succès (%s — Suivi : %s, ID : %s).',
+				$context === 'manual' ? 'Action manuelle' : 'Tentative #' . $attempt,
+				$data['tracking_number'] ?? 'N/A',
+				$data['shipment_id'] ?? 'N/A'
+			);
+		$order->add_order_note($note, false);
+
+		ubn_save_order_safely($order);
+	}
+
+	ubn_send_preparation_email($order, $data);
+
+	ubn_add_log(
+		'shipment_success',
+		$endpoint,
+		$payload,
+		$data,
+		$status_code,
+		$order_id,
+		sprintf('Shipment confirmed (%s, attempt #%d)', $context, $attempt)
+	);
+
+	return [
+		'success'         => true,
+		'tracking_number' => $data['tracking_number'] ?? '',
+		'shipment_id'     => $data['shipment_id'] ?? '',
+		'data'            => $data,
+	];
+}
+
+/**
+ * Read-only probe against UBN public tracking lookup to reconcile an order whose
+ * POST /shipments returned HTTP 409 shipment_outcome_unknown with a candidate_tracking.
+ */
+function ubn_reconcile_shipment_from_tracking($order_id, $candidate_tracking = '', $wallet_ref = '', $context = 'auto_reconcile', $attempt = 1) {
+	$order_id = (int) $order_id;
+	$order    = wc_get_order($order_id);
+
+	if (!$order) {
+		return [
+			'success' => false,
+			'found'   => false,
+			'message' => 'Commande introuvable #' . $order_id,
+		];
+	}
+
+	if (ubn_get_order_meta_val($order, '_ubn_shipment_created') === 'yes') {
+		return [
+			'success'         => true,
+			'found'           => true,
+			'already_created' => true,
+			'tracking_number' => (string) ubn_get_order_meta_val($order, '_ubn_tracking_number'),
+			'shipment_id'     => (string) ubn_get_order_meta_val($order, '_ubn_shipment_id'),
+		];
+	}
+
+	$candidate_tracking = sanitize_text_field((string) $candidate_tracking);
+	$wallet_ref         = sanitize_text_field((string) $wallet_ref);
+
+	if ($candidate_tracking === '' || $wallet_ref === '') {
+		$stored_cand = ubn_extract_candidate_shipment_info(ubn_get_order_meta_val($order, '_ubn_shipment_error'));
+		if ($candidate_tracking === '' && !empty($stored_cand['candidate_tracking'])) {
+			$candidate_tracking = $stored_cand['candidate_tracking'];
+		}
+		if ($wallet_ref === '' && !empty($stored_cand['wallet_ref'])) {
+			$wallet_ref = $stored_cand['wallet_ref'];
+		}
+	}
+
+	if ($candidate_tracking === '') {
+		return [
+			'success' => false,
+			'found'   => false,
+			'message' => 'Aucun numéro candidate_tracking UBN disponible pour réconciliation.',
+		];
+	}
+
+	$lookup_url = add_query_arg('tracking', rawurlencode($candidate_tracking), UBN_TRACKING_LOOKUP_URL);
+	$response   = wp_remote_get($lookup_url, [
+		'timeout' => 15,
+		'headers' => [
+			'Accept' => 'application/json',
+		],
+	]);
+
+	if (is_wp_error($response)) {
+		$err = $response->get_error_message();
+		ubn_add_log('debug', $lookup_url, ['tracking' => $candidate_tracking], ['wp_error' => $err], 'wp_error', $order_id, 'Tracking lookup failed during reconciliation');
+		return [
+			'success'      => false,
+			'found'        => false,
+			'lookup_error' => true,
+			'message'      => 'Erreur réseau lors de la vérification UBN : ' . $err,
+		];
+	}
+
+	$http_code = (int) wp_remote_retrieve_response_code($response);
+	$raw_body  = wp_remote_retrieve_body($response);
+	$decoded   = json_decode($raw_body, true);
+
+	if ($http_code === 200 && is_array($decoded) && !empty($decoded['success']) && !empty($decoded['data']['tracking'])) {
+		$lookup_data = $decoded['data'];
+
+		// Anti-collision postcode cross-check
+		$lookup_postcode = trim((string) ($lookup_data['recipient']['postcode'] ?? ''));
+		$order_postcode  = trim((string) ($order->get_shipping_postcode() ?: $order->get_billing_postcode()));
+		if ($lookup_postcode !== '' && $order_postcode !== '' && $lookup_postcode !== $order_postcode) {
+			$mismatch_msg = sprintf(
+				'Discordance de code postal lors de la réconciliation %s (UBN : %s vs Commande : %s). Réconciliation refusée.',
+				$candidate_tracking,
+				$lookup_postcode,
+				$order_postcode
+			);
+			ubn_add_log('shipment_error', $lookup_url, ['tracking' => $candidate_tracking], $lookup_data, (string) $http_code, $order_id, $mismatch_msg);
+			return [
+				'success'           => false,
+				'found'             => false,
+				'postcode_mismatch' => true,
+				'message'           => $mismatch_msg,
+			];
+		}
+
+		$tracking_num = sanitize_text_field((string) $lookup_data['tracking']);
+		$ship_id      = sanitize_text_field((string) ($lookup_data['shipment_id'] ?? ''));
+
+		$reconciled_data = [
+			'success'            => true,
+			'reconciled'         => true,
+			'reconciled_context' => $context,
+			'reconciled_at'      => current_time('mysql'),
+			'tracking_number'    => $tracking_num,
+			'shipment_id'        => $ship_id,
+			'wallet_ref'         => $wallet_ref,
+			'wallet_debit'       => '',
+			'pdf_url'            => '',
+			'ubn_status'         => sanitize_text_field((string) ($lookup_data['status'] ?? '')),
+			'lookup_snapshot'    => $lookup_data,
+		];
+
+		$label = ($context === 'manual_reconcile')
+			? 'Réconciliation manuelle'
+			: (($context === 'auto_reconcile_delayed') ? 'Auto-réconciliation différée T+45 s' : 'Auto-réconciliation');
+
+		$note = sprintf(
+			'Expédition UBN Speed confirmée et réconciliée (%s après timeout Hub — Suivi : %s, ID : %s%s). Aucun renvoi POST /shipments effectué (zéro doublon).',
+			$label,
+			$tracking_num,
+			$ship_id ?: 'N/A',
+			$wallet_ref ? ', Wallet : ' . $wallet_ref : ''
+		);
+
+		$final = ubn_finalize_shipment_success(
+			$order,
+			$reconciled_data,
+			$context,
+			$attempt,
+			$lookup_url,
+			['tracking' => $candidate_tracking],
+			$http_code,
+			$note
+		);
+		$final['found']      = true;
+		$final['reconciled'] = true;
+
+		return $final;
+	}
+
+	ubn_add_log(
+		'debug',
+		$lookup_url,
+		['tracking' => $candidate_tracking],
+		['http_code' => $http_code, 'body' => $raw_body],
+		(string) $http_code,
+		$order_id,
+		sprintf('Candidate tracking %s not found on UBN lookup (%s)', $candidate_tracking, $context)
+	);
+
+	return [
+		'success'   => false,
+		'found'     => false,
+		'http_code' => $http_code,
+		'message'   => sprintf('Aucune expédition trouvée sur le suivi UBN Speed pour %s (HTTP %d).', $candidate_tracking, $http_code),
+	];
 }
 
 // Disable frontend execution if disabled from settings 
@@ -1172,10 +1613,43 @@ function ubn_create_shipment($order_id, $options = []) {
 			? max(1, (int) $options['attempt'])
 			: max(1, $prev_attempt + 1);
 
+		// Pre-call anti-duplicate guard: if a previous 409/ambiguous error returned a candidate_tracking,
+		// always probe GET tracking lookup BEFORE ever calling POST /shipments again.
+		$existing_error = ubn_get_order_meta_val($order, '_ubn_shipment_error');
+		if (!empty($existing_error)) {
+			$prev_cand = ubn_extract_candidate_shipment_info($existing_error);
+			if (!empty($prev_cand['candidate_tracking'])) {
+				$pre_rec = ubn_reconcile_shipment_from_tracking(
+					$order_id,
+					$prev_cand['candidate_tracking'],
+					$prev_cand['wallet_ref'],
+					$context === 'manual' ? 'manual_reconcile' : 'auto_reconcile',
+					$attempt
+				);
+				if (!empty($pre_rec['success'])) {
+					return $pre_rec;
+				}
+				if ($prev_cand['retry_allowed'] === false) {
+					$guard_msg = sprintf(
+						'Sécurité anti-doublon : le suivi candidat %s est introuvable sur UBN (%s) mais UBN interdit le renvoi (retry_allowed=false, Wallet : %s). Vérifiez auprès d\'UBN puis cliquez sur « Effacer cette erreur » si une recréation est réellement nécessaire.',
+						$prev_cand['candidate_tracking'],
+						$pre_rec['message'] ?? 'HTTP 404',
+						$prev_cand['wallet_ref'] ?: 'N/A'
+					);
+					$order->add_order_note('UBN Speed : ' . $guard_msg, false);
+					ubn_save_order_safely($order);
+					return [
+						'success' => false,
+						'message' => $guard_msg,
+					];
+				}
+			}
+		}
+
 		$payload = ubn_build_shipment_payload($order);
 		$config  = ubn_get_api_config();
 
-		$record_shipment_failure = function ($err_msg, $status_code_val, $error_payload_meta, $email_error_data, $is_retryable, $endpoint_val = '', $is_ambiguous = false) use ($order, $order_id, $payload, $context, $attempt) {
+		$record_shipment_failure = function ($err_msg, $status_code_val, $error_payload_meta, $email_error_data, $is_retryable, $endpoint_val = '', $is_ambiguous = false, $suppress_email = false, $custom_note = '') use ($order, $order_id, $payload, $context, $attempt) {
 			$error_payload_meta['attempt']      = $attempt;
 			$error_payload_meta['max_attempts'] = UBN_MAX_SHIPMENT_ATTEMPTS;
 			$error_payload_meta['recorded_at']  = current_time('mysql');
@@ -1231,44 +1705,54 @@ function ubn_create_shipment($order_id, $options = []) {
 				// Final scheduled failure (all retries exhausted OR permanent/ambiguous error)
 				delete_post_meta($order_id, '_ubn_next_retry_at');
 				delete_post_meta($order_id, '_ubn_next_retry_attempt');
-				update_post_meta($order_id, '_ubn_retry_exhausted', 'yes');
+				if (!$suppress_email) {
+					update_post_meta($order_id, '_ubn_retry_exhausted', 'yes');
+				}
 
 				$order->delete_meta_data('_ubn_next_retry_at');
 				$order->delete_meta_data('_ubn_next_retry_attempt');
-				$order->update_meta_data('_ubn_retry_exhausted', 'yes');
-				$note_msg = $is_ambiguous
-					? sprintf(
-						'UBN Speed : timeout amont détecté (Tentative #%d/%d — %s). Relances automatiques bloquées pour éviter un doublon : vérifier WC-%s dans UBN Speed avant toute relance manuelle.',
-						$attempt,
-						UBN_MAX_SHIPMENT_ATTEMPTS,
-						$err_msg,
-						$order->get_order_number()
-					)
-					: sprintf(
-						'UBN Speed : échec définitif de création d\'expédition (Tentative #%d/%d — %s). Intervention manuelle requise.',
-						$attempt,
-						UBN_MAX_SHIPMENT_ATTEMPTS,
-						$err_msg
-					);
+				if (!$suppress_email) {
+					$order->update_meta_data('_ubn_retry_exhausted', 'yes');
+				}
+				$note_msg = !empty($custom_note)
+					? $custom_note
+					: ($is_ambiguous
+						? sprintf(
+							'UBN Speed : timeout amont détecté (Tentative #%d/%d — %s). Relances automatiques bloquées pour éviter un doublon : vérifier WC-%s dans UBN Speed avant toute relance manuelle.',
+							$attempt,
+							UBN_MAX_SHIPMENT_ATTEMPTS,
+							$err_msg,
+							$order->get_order_number()
+						)
+						: sprintf(
+							'UBN Speed : échec définitif de création d\'expédition (Tentative #%d/%d — %s). Intervention manuelle requise.',
+							$attempt,
+							UBN_MAX_SHIPMENT_ATTEMPTS,
+							$err_msg
+						));
 				$order->add_order_note($note_msg, false);
 				ubn_save_order_safely($order);
 
-				ubn_send_shipment_failure_email(
-					$order_id,
-					$payload ?: [],
-					$email_error_data,
-					$attempt,
-					$is_retryable,
-					$is_ambiguous
-				);
+				if (!$suppress_email) {
+					ubn_send_shipment_failure_email(
+						$order_id,
+						$payload ?: [],
+						$email_error_data,
+						$attempt,
+						$is_retryable,
+						$is_ambiguous
+					);
+				}
 			} else {
-				$note_msg = $is_ambiguous
-					? sprintf(
-						'UBN Speed : timeout amont lors de la création manuelle (%s). Vérifier WC-%s dans UBN Speed avant de relancer pour éviter un doublon.',
-						$err_msg,
-						$order->get_order_number()
-					)
-					: sprintf('UBN Speed : échec lors de la création manuelle de l\'expédition (%s).', $err_msg);
+				$note_msg = !empty($custom_note)
+					? $custom_note
+					: ($is_ambiguous
+						? sprintf(
+							'UBN Speed : timeout amont lors de la création manuelle (%s). Vérifier WC-%s dans UBN Speed avant de relancer pour éviter un doublon.',
+							$err_msg,
+							$order->get_order_number()
+						)
+						: sprintf('UBN Speed : échec lors de la création manuelle de l\'expédition (%s).', $err_msg));
 				$order->add_order_note($note_msg, false);
 				ubn_save_order_safely($order);
 			}
@@ -1347,17 +1831,53 @@ function ubn_create_shipment($order_id, $options = []) {
 				$err_msg .= ' (Code postal attendu : ' . $data['data']['expected_postcode'] . ')';
 			}
 
+			$cand = ubn_extract_candidate_shipment_info($data);
+
+			// Immediate auto-reconciliation if UBN Hub returned a candidate_tracking (e.g. HTTP 409 shipment_outcome_unknown)
+			if (!empty($cand['candidate_tracking'])) {
+				sleep(4);
+				$rec = ubn_reconcile_shipment_from_tracking(
+					$order_id,
+					$cand['candidate_tracking'],
+					$cand['wallet_ref'],
+					'auto_reconcile',
+					$attempt
+				);
+				if (!empty($rec['success'])) {
+					return $rec;
+				}
+			}
+
 			$is_retryable = ubn_is_retryable_shipment_failure(false, $status_code, $data, $response_body);
 			$is_ambiguous = ubn_is_ambiguous_shipment_timeout(false, $status_code, $data, $response_body);
+
+			$defer_alert = ($context === 'scheduled' && !empty($cand['candidate_tracking']));
+			$custom_note = '';
+			$error_meta  = [
+				'status_code' => $status_code,
+				'response'    => $data,
+				'raw'         => $response_body,
+			];
+			if (!empty($cand['candidate_tracking'])) {
+				$error_meta['candidate_tracking'] = $cand['candidate_tracking'];
+			}
+			if (!empty($cand['wallet_ref'])) {
+				$error_meta['wallet_ref'] = $cand['wallet_ref'];
+			}
+
+			if ($defer_alert) {
+				ubn_schedule_candidate_reconciliation($order_id, $cand['candidate_tracking'], $cand['wallet_ref'], $attempt, 45);
+				$custom_note = sprintf(
+					'UBN Speed : timeout Hub %d (suivi candidat %s non encore visible à T+4 s). Vérification automatique lecture seule programmée dans 45 s sans renvoi de création (zéro doublon).',
+					(int) $status_code,
+					$cand['candidate_tracking']
+				);
+			}
 
 			$record_shipment_failure(
 				$err_msg,
 				$status_code,
-				[
-					'status_code' => $status_code,
-					'response'    => $data,
-					'raw'         => $response_body,
-				],
+				$error_meta,
 				[
 					'status_code'      => $status_code,
 					'raw_response'     => $response_body,
@@ -1365,7 +1885,9 @@ function ubn_create_shipment($order_id, $options = []) {
 				],
 				$is_retryable,
 				$endpoint,
-				$is_ambiguous
+				$is_ambiguous,
+				$defer_alert,
+				$custom_note
 			);
 
 			return [
@@ -1376,78 +1898,7 @@ function ubn_create_shipment($order_id, $options = []) {
 			];
 		}
 
-		// Shipment succeeded -> cancel any pending scheduled retries and clear error flags
-		ubn_clear_scheduled_shipment_retries($order_id);
-
-		delete_post_meta($order_id, '_ubn_shipment_error');
-		delete_post_meta($order_id, '_ubn_next_retry_at');
-		delete_post_meta($order_id, '_ubn_next_retry_attempt');
-		delete_post_meta($order_id, '_ubn_retry_exhausted');
-
-		$success_json = wp_json_encode($data, JSON_PRETTY_PRINT);
-
-		// Save shipment meta (both legacy post meta and HPOS order object meta)
-		update_post_meta($order_id, '_ubn_order', 'yes');
-		update_post_meta($order_id, '_ubn_shipment_created', 'yes');
-		update_post_meta($order_id, '_ubn_shipment_attempts', (string) $attempt);
-		update_post_meta($order_id, '_ubn_shipment_success', $success_json);
-		update_post_meta($order_id, '_ubn_tracking_number', $data['tracking_number'] ?? '');
-		update_post_meta($order_id, '_ubn_shipment_id', $data['shipment_id'] ?? '');
-		update_post_meta($order_id, '_ubn_wallet_debit', $data['wallet_debit'] ?? '');
-		update_post_meta($order_id, '_ubn_wallet_ref', $data['wallet_ref'] ?? '');
-		update_post_meta($order_id, '_ubn_pdf_url', $data['pdf_url'] ?? '');
-		update_post_meta($order_id, '_ubn_shipment_response', $data);
-
-		// HPOS compatibility: explicitly update WC_Order meta and persist safely
-		if ($order && is_a($order, 'WC_Order')) {
-			$order->delete_meta_data('_ubn_shipment_error');
-			$order->delete_meta_data('_ubn_next_retry_at');
-			$order->delete_meta_data('_ubn_next_retry_attempt');
-			$order->delete_meta_data('_ubn_retry_exhausted');
-
-			$order->update_meta_data('_ubn_order', 'yes');
-			$order->update_meta_data('_ubn_shipment_created', 'yes');
-			$order->update_meta_data('_ubn_shipment_attempts', (string) $attempt);
-			$order->update_meta_data('_ubn_shipment_success', $success_json);
-			$order->update_meta_data('_ubn_tracking_number', sanitize_text_field($data['tracking_number'] ?? ''));
-			$order->update_meta_data('_ubn_shipment_id', sanitize_text_field($data['shipment_id'] ?? ''));
-			$order->update_meta_data('_ubn_wallet_debit', sanitize_text_field($data['wallet_debit'] ?? ''));
-			$order->update_meta_data('_ubn_wallet_ref', sanitize_text_field($data['wallet_ref'] ?? ''));
-			$order->update_meta_data('_ubn_pdf_url', esc_url_raw($data['pdf_url'] ?? ''));
-			$order->update_meta_data('_ubn_shipment_response', $data);
-
-			$order->add_order_note(
-				sprintf(
-					'Expédition UBN Speed créée avec succès (%s — Suivi : %s, ID : %s).',
-					$context === 'manual' ? 'Action manuelle' : 'Tentative #' . $attempt,
-					$data['tracking_number'] ?? 'N/A',
-					$data['shipment_id'] ?? 'N/A'
-				),
-				false
-			);
-
-			ubn_save_order_safely($order);
-		}
-
-		ubn_send_preparation_email($order, $data);
-
-		// Success log
-		ubn_add_log(
-			'shipment_success',
-			$endpoint,
-			$payload,
-			$data,
-			$status_code,
-			$order_id,
-			sprintf('Shipment created successfully (%s, attempt #%d)', $context, $attempt)
-		);
-
-		return [
-			'success'         => true,
-			'tracking_number' => $data['tracking_number'] ?? '',
-			'shipment_id'     => $data['shipment_id'] ?? '',
-			'data'            => $data,
-		];
+		return ubn_finalize_shipment_success($order, $data, $context, $attempt, $endpoint, $payload, $status_code);
 	} finally {
 		delete_transient($lock_key);
 	}
@@ -3429,12 +3880,21 @@ function ubn_render_order_metabox($post_or_order) {
 				admin_url('admin.php?ubn_action=retry_shipment&order_id=' . $order_id),
 				'ubn_retry_shipment_' . $order_id
 			);
+			$cand      = ubn_extract_candidate_shipment_info($error);
 			$order_ref = $order ? $order->get_order_number() : $order_id;
 			echo '<p style="color:#dc3232;font-weight:600;margin-bottom:8px;">Échec de création de l\'expédition UBN.</p>';
 			if (ubn_error_meta_is_ambiguous_timeout($error)) {
-				echo '<p style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:8px;border-radius:4px;font-size:12px;margin-bottom:8px;"><strong>Attention anti-doublon :</strong> timeout UBN. Vérifier <code>WC-' . esc_html($order_ref) . '</code> dans UBN Speed avant de relancer.</p>';
+				echo '<p style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:8px;border-radius:4px;font-size:12px;margin-bottom:8px;"><strong>Attention anti-doublon :</strong> timeout UBN. Vérifier <code>WC-' . esc_html($order_ref) . '</code>' . (!empty($cand['candidate_tracking']) ? ' / <code>' . esc_html($cand['candidate_tracking']) . '</code>' : '') . ' dans UBN Speed avant de relancer.</p>';
 			}
-			echo '<p><a href="' . esc_url($retry_url) . '" class="button button-primary" onclick="return confirm(\'Avez-vous vérifié que la commande n\\\'existe pas déjà dans UBN Speed avant de relancer ?\');">Réessayer maintenant</a></p>';
+			if (!empty($cand['candidate_tracking'])) {
+				$reconcile_url = wp_nonce_url(
+					admin_url('admin.php?ubn_action=reconcile_shipment&order_id=' . $order_id),
+					'ubn_reconcile_shipment_' . $order_id
+				);
+				echo '<p><a href="' . esc_url($reconcile_url) . '" class="button button-primary">Vérifier &amp; Réconcilier sur UBN (' . esc_html($cand['candidate_tracking']) . ')</a></p>';
+			} else {
+				echo '<p><a href="' . esc_url($retry_url) . '" class="button button-primary" onclick="return confirm(\'Avez-vous vérifié que la commande n\\\'existe pas déjà dans UBN Speed avant de relancer ?\');">Réessayer maintenant</a></p>';
+			}
 		} elseif ($order && ubn_is_ubn_order($order)) {
 			$create_url = wp_nonce_url(
 				admin_url('admin.php?ubn_action=retry_shipment&order_id=' . $order_id),
@@ -3602,12 +4062,24 @@ function ubn_show_shipment_debug_admin($order) {
 			'ubn_clear_error_' . $order_id
 		);
 
+		$cand          = ubn_extract_candidate_shipment_info($error);
+		$reconcile_btn = '';
+		if (!empty($cand['candidate_tracking'])) {
+			$reconcile_url = wp_nonce_url(
+				admin_url('admin.php?ubn_action=reconcile_shipment&order_id=' . $order_id),
+				'ubn_reconcile_shipment_' . $order_id
+			);
+			$reconcile_btn = '<a href="' . esc_url($reconcile_url) . '" class="button button-primary">Vérifier &amp; Réconcilier sur UBN (' . esc_html($cand['candidate_tracking']) . ')</a>';
+		}
+
 		$retry_banner = '';
 		if ($next_retry_at > time()) {
 			$retry_banner = '<div style="margin-top:8px;padding:8px 10px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:4px;color:#1e40af;font-size:12px;font-weight:600;">Nouvelle tentative automatique #' . esc_html($next_attempt ?: 2) . '/' . esc_html(UBN_MAX_SHIPMENT_ATTEMPTS) . ' programmée à ' . esc_html(wp_date('d/m/Y H:i', $next_retry_at)) . '.</div>';
 		} elseif (ubn_error_meta_is_ambiguous_timeout($error)) {
-			$retry_banner = '<div style="margin-top:8px;padding:8px 10px;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;color:#92400e;font-size:12px;font-weight:600;">Garde-fou anti-doublon : timeout amont UBN. L\'expédition a peut-être quand même été créée côté UBN Speed. Vérifier la référence WC-' . esc_html($order->get_order_number()) . ' sur UBN Speed avant toute relance manuelle.</div>';
+			$retry_banner = '<div style="margin-top:8px;padding:8px 10px;background:#fef3c7;border:1px solid #f59e0b;border-radius:4px;color:#92400e;font-size:12px;font-weight:600;">Garde-fou anti-doublon : timeout amont UBN. L\'expédition a peut-être quand même été créée côté UBN Speed. Vérifier la référence WC-' . esc_html($order->get_order_number()) . (!empty($cand['candidate_tracking']) ? ' (suivi candidat : ' . esc_html($cand['candidate_tracking']) . ')' : '') . ' sur UBN Speed avant toute relance manuelle.</div>';
 		}
+
+		$retry_btn_class = $reconcile_btn ? 'button button-secondary' : 'button button-primary';
 
 		echo '
 		<div style="
@@ -3632,9 +4104,10 @@ function ubn_show_shipment_debug_admin($order) {
 			">' . esc_html(is_string($error) ? $error : wp_json_encode($error, JSON_PRETTY_PRINT)) . '</pre>
 
 			<div style="margin-top:12px; display:flex; gap:10px; flex-wrap:wrap;">
+				' . $reconcile_btn . '
 				<a
 					href="' . esc_url($retry_url) . '"
-					class="button button-primary"
+					class="' . esc_attr($retry_btn_class) . '"
 					onclick="return confirm(\'Relancer la création de l\\\'expédition UBN Speed avec les données actuelles de la commande ?\');"
 				>
 					Réessayer l\'expédition UBN maintenant
@@ -3779,6 +4252,31 @@ function ubn_handle_order_edit_page_actions() {
 			exit;
 		}
 
+		if ($action === 'reconcile_shipment') {
+			check_admin_referer('ubn_reconcile_shipment_' . $order_id);
+			$res = ubn_reconcile_shipment_from_tracking($order_id, '', '', 'manual_reconcile');
+
+			$redirect_url = wp_get_referer() ?: ubn_get_order_edit_link($order_id);
+			$redirect_url = remove_query_arg(['ubn_notice', 'ubn_order', 'ubn_tracking', 'ubn_msg', 'ubn_action'], $redirect_url);
+
+			if (!empty($res['success'])) {
+				$redirect_url = add_query_arg([
+					'ubn_notice'   => 'reconciled',
+					'ubn_order'    => $order_id,
+					'ubn_tracking' => rawurlencode($res['tracking_number'] ?? ''),
+				], $redirect_url);
+			} else {
+				$redirect_url = add_query_arg([
+					'ubn_notice' => 'error',
+					'ubn_order'  => $order_id,
+					'ubn_msg'    => rawurlencode($res['message'] ?? 'Expédition non trouvée lors de la vérification UBN.'),
+				], $redirect_url);
+			}
+
+			wp_safe_redirect($redirect_url);
+			exit;
+		}
+
 		if ($action === 'clear_error') {
 			check_admin_referer('ubn_clear_error_' . $order_id);
 			delete_post_meta($order_id, '_ubn_shipment_error');
@@ -3826,6 +4324,8 @@ function ubn_display_admin_notices() {
 
 	if ($notice_type === 'success') {
 		echo '<div class="notice notice-success is-dismissible" style="border-left-color:#46b450;"><p><strong>✓ UBN Speed :</strong> Expédition créée avec succès pour la commande <strong>#' . esc_html($order_id) . '</strong>' . ($tracking ? ' (N° de suivi : <strong>' . esc_html($tracking) . '</strong>)' : '') . '.</p></div>';
+	} elseif ($notice_type === 'reconciled') {
+		echo '<div class="notice notice-success is-dismissible" style="border-left-color:#46b450;"><p><strong>✓ UBN Speed :</strong> Expédition existante confirmée et réconciliée sans doublon pour la commande <strong>#' . esc_html($order_id) . '</strong>' . ($tracking ? ' (N° de suivi : <strong>' . esc_html($tracking) . '</strong>)' : '') . '.</p></div>';
 	} elseif ($notice_type === 'error') {
 		echo '<div class="notice notice-error is-dismissible" style="border-left-color:#dc3232;"><p><strong>✕ UBN Speed :</strong> Échec de l\'expédition pour la commande <strong>#' . esc_html($order_id) . '</strong> : ' . esc_html($msg) . '</p></div>';
 	} elseif ($notice_type === 'cleared') {
